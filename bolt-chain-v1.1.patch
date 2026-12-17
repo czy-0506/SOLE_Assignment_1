@@ -1,0 +1,683 @@
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index 04621e8fa..5ede52443 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -2206,6 +2206,15 @@ public:
+     return false;
+   }
+ 
++  /// Match a plain register/immediate compare and direct equality branch.
++  /// Return the immediate only if all accepted values can be exchanged
++  /// without changing instruction width. InputSize includes both instructions.
++  virtual MCOperand *matchEqualityCompare(MCInst &Cmp, const MCInst &Branch,
++                                          unsigned InputSize,
++                                          MCRegister &Reg) const {
++    return nullptr;
++  }
++
+   /// Return the conditional code used in a conditional jump instruction.
+   /// Returns invalid code if not conditional jump.
+   virtual unsigned getCondCode(const MCInst &Inst) const {
+diff --git a/bolt/include/bolt/Passes/CompareChainReordering.h b/bolt/include/bolt/Passes/CompareChainReordering.h
+new file mode 100644
+index 000000000..e54c78201
+--- /dev/null
++++ b/bolt/include/bolt/Passes/CompareChainReordering.h
+@@ -0,0 +1,26 @@
++//===- bolt/Passes/CompareChainReordering.h ---------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_COMPARECHAINREORDERING_H
++#define BOLT_PASSES_COMPARECHAINREORDERING_H
++
++#include "bolt/Passes/BinaryPasses.h"
++
++namespace llvm::bolt {
++
++/// Reorder equality tests without changing the final flags on the miss path.
++class CompareChainReordering : public BinaryFunctionPass {
++public:
++  CompareChainReordering() : BinaryFunctionPass(false) {}
++  const char *getName() const override { return "compare chain reordering"; }
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
++} // namespace llvm::bolt
++
++#endif
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index a7514d4be..718cbcf9b 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -7,6 +7,7 @@ add_llvm_library(LLVMBOLTPasses
+   BranchLivenessUtils.cpp
+   CMOVConversion.cpp
+   CacheMetrics.cpp
++  CompareChainReordering.cpp
+   DataflowAnalysis.cpp
+   DataflowInfoManager.cpp
+   FrameAnalysis.cpp
+diff --git a/bolt/lib/Passes/CompareChainReordering.cpp b/bolt/lib/Passes/CompareChainReordering.cpp
+new file mode 100644
+index 000000000..7f5bbbb4c
+--- /dev/null
++++ b/bolt/lib/Passes/CompareChainReordering.cpp
+@@ -0,0 +1,293 @@
++//===- bolt/Passes/CompareChainReordering.cpp -----------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/CompareChainReordering.h"
++#include "bolt/Utils/CommandLineOpts.h"
++#include "llvm/ADT/APInt.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/MC/MCInstrInfo.h"
++#include "llvm/Support/raw_ostream.h"
++#include <algorithm>
++#include <optional>
++
++using namespace llvm;
++using namespace llvm::bolt;
++
++namespace {
++using Block = BinaryBasicBlock;
++constexpr unsigned MaxLength = 16;
++// Policy for the initial implementation, not correctness requirements.
++constexpr uint64_t MinEntries = 10000;
++constexpr unsigned MinSavingPercent = 15;
++// Allow at most five additional minority outcomes per 100 chain entries.
++// This is a policy threshold, not a hardware misprediction measurement.
++constexpr unsigned MaxExtraRiskPerHundred = 5;
++
++// Sites stay in place. A case travels together with its destination and count.
++struct Site {
++  Block *BB;
++  Block *Next;
++  MCOperand *Imm;
++};
++struct Case {
++  int64_t Key;
++  Block *Target;
++  uint64_t Hits;
++};
++
++bool isLinuxUserELF(const BinaryContext &BC) {
++  if (!BC.isELF() || BC.IsLinuxKernel ||
++      BC.TheTriple->getArch() != Triple::x86_64)
++    return false;
++  if (BC.TheTriple->isOSLinux())
++    return true;
++  // Ordinary Linux executables often have ELFOSABI_NONE. In that case
++  // require positive evidence and skip ambiguous static binaries.
++  if (BC.TheTriple->getOS() != Triple::UnknownOS)
++    return false;
++  auto Interp = BC.getUniqueSectionByName(".interp");
++  if (!Interp)
++    return false;
++  StringRef Path = Interp->getContents().split('\0').first;
++  return Path.ends_with("/ld-linux-x86-64.so.2") ||
++         Path.ends_with("/ld-musl-x86_64.so.1");
++}
++
++bool isSimpleExit(const Block &BB, const BinaryContext &BC) {
++  if (!BB.succ_empty() || BB.empty() || BB.size() > 3 ||
++      !BC.MIB->isReturn(BB.back()))
++    return false;
++  for (const MCInst &Inst : BB) {
++    if (BC.MIB->isPseudo(Inst) || BC.MIB->isPrefix(Inst) ||
++        BC.MIB->isCall(Inst) || BC.MII->get(Inst.getOpcode()).isCompare() ||
++        (&Inst != &BB.back() && BC.MIB->isTerminator(Inst)))
++      return false;
++  }
++  return true;
++}
++
++bool isPrivateSuccessor(const Block *Dest, const Block &From) {
++  return Dest && Dest->getFunction() == From.getFunction() && Dest->isValid() &&
++         !Dest->isEntryPoint() && !Dest->isLandingPad() &&
++         Dest->pred_size() == 1 && *Dest->pred_begin() == &From;
++}
++
++// The sum of at most 16 entering counts fits in 68 bits. Leave room
++// for percentage products and aggregation across functions.
++APInt cost(ArrayRef<Case> Cases, uint64_t Entries) {
++  APInt Cost(160, 0);
++  for (const Case &C : Cases) {
++    Cost += Entries;
++    Entries -= C.Hits;
++  }
++  return Cost;
++}
++
++// Predict the more frequent direction independently at each branch. Recompute
++// the number reaching each test in this order, including the fixed last test.
++std::optional<APInt> predictionRisk(ArrayRef<Case> Cases, uint64_t Remaining,
++                                    uint64_t DefaultCount) {
++  APInt Risk(160, 0);
++  for (const Case &C : Cases) {
++    if (C.Hits > Remaining)
++      return std::nullopt;
++    Remaining -= C.Hits;
++    Risk += std::min(C.Hits, Remaining);
++  }
++  if (Remaining != DefaultCount)
++    return std::nullopt;
++  return Risk;
++}
++
++void printOrder(BinaryFunction &BF, StringRef Phase, ArrayRef<Case> Cases,
++                uint64_t Entries, const APInt &Cost) {
++  raw_ostream &OS = BF.getBinaryContext().outs();
++  OS << "BOLT-INFO: compare-chain " << BF.getPrintName() << ' ' << Phase
++     << " cost=" << Cost << " key:in:hit:miss:target";
++  for (const Case &C : Cases) {
++    OS << ' ' << C.Key << ':' << Entries << ':' << C.Hits << ':'
++       << Entries - C.Hits << ':' << C.Target->getInputOffset();
++    Entries -= C.Hits;
++  }
++  OS << '\n';
++}
++
++// Return a diagnostic on failure. No instruction or CFG is touched until
++// the complete chain including the default exit has passed all checks.
++StringRef reorder(BinaryFunction &BF, APInt &Saved) {
++  BinaryContext &BC = BF.getBinaryContext();
++  auto &Layout = BF.getLayout();
++  if (BF.isMultiEntry() || !BF.getInternalRefDataRelocations().empty())
++    return "extra-entry";
++  if (!BF.hasCFG() || Layout.block_empty() || BF.hasUnknownControlFlow() ||
++      BF.hasJumpTables() || BF.hasEHRanges() || BF.isSplit() ||
++      BF.isFragment() || !BF.getFragments().empty() ||
++      BF.hasIndirectTargetToSplitFragment() || BF.hasExternalRefRelocations() ||
++      BF.isPseudo() || !BF.validateCFG())
++    return "complex-cfg";
++  if (!BF.hasValidProfile() ||
++      !(BF.getProfileFlags() & BinaryFunction::PF_BRANCH) ||
++      BF.hasInferredProfile())
++    return "profile";
++  Block *BB = Layout.block_front();
++  if (!BB->isEntryPoint() || BB->getInputOffset() || !BB->pred_empty())
++    return "entry";
++
++  const uint64_t Entries = BF.getExecutionCount();
++  uint64_t Remaining = Entries;
++  SmallVector<Site, MaxLength> Sites;
++  SmallVector<Case, MaxLength> Cases;
++  SmallPtrSet<Block *, MaxLength> Targets;
++  MCRegister ChainReg;
++
++  while (!BB->succ_empty()) {
++    if (Cases.size() == MaxLength)
++      return "too-long";
++    if (BB->size() != 2 || BB->succ_size() != 2 || BB->branch_info_size() != 2)
++      return "shape";
++    MCRegister Reg;
++    MCOperand *Imm = BC.MIB->matchEqualityCompare(BB->front(), BB->back(),
++                                                  BB->getOriginalSize(), Reg);
++    if (!Imm)
++      return "encoding";
++    if (!Cases.empty() && Reg != ChainReg)
++      return "mixed-register";
++    ChainReg = Reg;
++    if (llvm::any_of(Cases,
++                     [&](const Case &C) { return C.Key == Imm->getImm(); }))
++      return "duplicate-key";
++
++    Block *Hit = BB->getConditionalSuccessor(true);
++    Block *Next = BB->getConditionalSuccessor(false);
++    if (Hit == Next || !isPrivateSuccessor(Hit, *BB) ||
++        !isPrivateSuccessor(Next, *BB) || !Targets.insert(Hit).second ||
++        !isSimpleExit(*Hit, BC) || Cases.size() + 1 >= Layout.block_size() ||
++        Layout.getBlock(Cases.size() + 1) != Next ||
++        BB->getEndOffset() != Next->getInputOffset())
++      return "successors";
++    const MCSymbol *TBB = Next->getLabel(), *FBB = nullptr;
++    MCInst *Cond = nullptr, *Uncond = nullptr;
++    if (!BB->analyzeBranch(TBB, FBB, Cond, Uncond) || Cond != &BB->back() ||
++        Uncond || TBB != Hit->getLabel() || FBB != Next->getLabel() ||
++        BC.MIB->getTargetSymbol(*Cond) != TBB)
++      return "branch-target";
++
++    const auto &Taken = BB->getTakenBranchInfo();
++    const auto &Fall = BB->getFallthroughBranchInfo();
++    if (Taken.MispredictedCount ||
++        (Fall.MispredictedCount &&
++         Fall.MispredictedCount != Block::COUNT_INFERRED))
++      return "mispredictions";
++    if (BB->getExecutionCount() != Remaining ||
++        Remaining == Block::COUNT_NO_PROFILE ||
++        Taken.Count == Block::COUNT_NO_PROFILE ||
++        Fall.Count == Block::COUNT_NO_PROFILE || Taken.Count > Remaining ||
++        Remaining - Taken.Count != Fall.Count ||
++        Hit->getExecutionCount() != Taken.Count ||
++        Next->getExecutionCount() != Fall.Count)
++      return "counts";
++    Sites.push_back({BB, Next, Imm});
++    Cases.push_back({Imm->getImm(), Hit, Taken.Count});
++    Remaining = Fall.Count;
++    BB = Next;
++  }
++  if (Cases.size() < 3 || Targets.contains(BB) || !isSimpleExit(*BB, BC) ||
++      BF.size() != 2 * Cases.size() + 1)
++    return "incomplete";
++  if (Entries < MinEntries)
++    return "cold";
++
++  const uint64_t DefaultCount = Remaining;
++  auto Plan = Cases;
++  // Keep flags from the original last comparison on the all-miss path.
++  std::stable_sort(
++      Plan.begin(), Plan.end() - 1,
++      [](const Case &A, const Case &B) { return A.Hits > B.Hits; });
++  const APInt Before = cost(Cases, Entries);
++  const APInt After = cost(Plan, Entries);
++  if (After.uge(Before))
++    return "ordered";
++  const APInt Delta = Before - After;
++  if ((Delta * 100).ult(Before * MinSavingPercent))
++    return "low-benefit";
++
++  const auto OldRisk = predictionRisk(Cases, Entries, DefaultCount);
++  const auto NewRisk = predictionRisk(Plan, Entries, DefaultCount);
++  if (!OldRisk || !NewRisk)
++    return "counts";
++
++  // Cross-multiply after widening. Equality is admissible. The division
++  // below only displays the largest admissible integral increase.
++  const APInt Budget = APInt(160, Entries) * MaxExtraRiskPerHundred;
++  const bool Reject =
++      NewRisk->ugt(*OldRisk) && ((*NewRisk - *OldRisk) * 100).ugt(Budget);
++  if (opts::Verbosity) {
++    printOrder(BF, "before", Cases, Entries, Before);
++    printOrder(BF, "candidate", Plan, Entries, After);
++    BC.outs() << "BOLT-INFO: compare-chain " << BF.getPrintName()
++              << " entries=" << Entries << " risk-old=" << *OldRisk
++              << " risk-new=" << *NewRisk << " allowed=" << Budget.udiv(100)
++              << " decision=" << (Reject ? "risk-too-high" : "apply") << '\n';
++  }
++  if (Reject)
++    return "risk-too-high";
++
++  Remaining = Entries;
++  for (size_t I = 0; I < Sites.size(); ++I) {
++    auto [Pos, Next, Imm] = Sites[I];
++    const auto &[Key, Target, Hits] = Plan[I];
++    Block *Old = Cases[I].Target;
++    Pos->setExecutionCount(Remaining);
++    if (Old != Target) {
++      Imm->setImm(Key);
++      BC.MIB->replaceBranchTarget(Pos->back(), Target->getLabel(),
++                                  BC.Ctx.get());
++      Pos->replaceSuccessor(Old, Target, Hits, 0);
++    } else {
++      Pos->setSuccessorBranchInfo(*Target, Hits, 0);
++    }
++    Remaining -= Hits;
++    Pos->setSuccessorBranchInfo(*Next, Remaining, Block::COUNT_INFERRED);
++  }
++  assert(Remaining == DefaultCount && "changed default count");
++  if (opts::Verbosity)
++    printOrder(BF, "after", Plan, Entries, After);
++  Saved += Delta;
++  return {};
++}
++} // namespace
++
++Error CompareChainReordering::runOnFunctions(BinaryContext &BC) {
++  const bool Supported = isLinuxUserELF(BC);
++  uint64_t Checked = 0, Changed = 0;
++  APInt Saved(160, 0);
++  StringMap<uint64_t> Skips;
++  Skips["risk-too-high"] = 0;
++  for (auto &[Address, BF] : BC.getBinaryFunctions()) {
++    ++Checked;
++    StringRef Reason = !Supported            ? "platform"
++                       : !shouldOptimize(BF) ? "ineligible"
++                                             : reorder(BF, Saved);
++    if (Reason.empty()) {
++      ++Changed;
++      continue;
++    }
++    ++Skips[Reason];
++    if (opts::Verbosity)
++      BC.outs() << "BOLT-INFO: compare-chain " << BF.getPrintName()
++                << " skip=" << Reason << '\n';
++  }
++  BC.outs() << "BOLT-INFO: compare-chains checked=" << Checked
++            << " rewritten=" << Changed << " saved=" << Saved;
++  for (const auto &S : Skips)
++    BC.outs() << ' ' << S.getKey() << '=' << S.getValue();
++  BC.outs() << '\n';
++  return Error::success();
++}
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b62..876e36038 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -12,6 +12,7 @@
+ #include "bolt/Passes/AllocCombiner.h"
+ #include "bolt/Passes/AsmDump.h"
+ #include "bolt/Passes/CMOVConversion.h"
++#include "bolt/Passes/CompareChainReordering.h"
+ #include "bolt/Passes/FixRISCVCallsPass.h"
+ #include "bolt/Passes/FixRelaxationPass.h"
+ #include "bolt/Passes/FrameOptimizer.h"
+@@ -280,6 +281,11 @@ static cl::opt<bool> ThreeWayBranchFlag("three-way-branch",
+                                         cl::ReallyHidden,
+                                         cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> ReorderCompareChains(
++    "reorder-compare-chains",
++    cl::desc("order entry equality comparisons by branch frequency (x86-64)"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> CMOVConversionFlag("cmov-conversion",
+                                         cl::desc("fold jcc+mov into cmov"),
+                                         cl::ReallyHidden,
+@@ -463,6 +469,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   Manager.registerPass(std::make_unique<ThreeWayBranch>(),
+                        opts::ThreeWayBranchFlag);
+ 
++  if (opts::ReorderCompareChains && !opts::Instrument)
++    Manager.registerPass(std::make_unique<CompareChainReordering>());
++
+   Manager.registerPass(std::make_unique<ReorderBasicBlocks>(PrintReordered));
+ 
+   Manager.registerPass(std::make_unique<EliminateUnreachableBlocks>(PrintUCE),
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index f2a52e188..64d66236c 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -108,6 +108,35 @@ public:
+     return X86::isNOP(Inst.getOpcode());
+   }
+ 
++  MCOperand *matchEqualityCompare(MCInst &Cmp, const MCInst &Branch,
++                                    unsigned InputSize,
++                                    MCRegister &Reg) const override {
++    if (Cmp.getOpcode() != X86::CMP32ri8 || Cmp.getFlags() ||
++        MCPlus::getNumPrimeOperands(Cmp) != 2 || !Cmp.getOperand(0).isReg() ||
++        !Cmp.getOperand(1).isImm() || Cmp.getOperand(1).getImm() < 0 ||
++        Cmp.getOperand(1).getImm() > 127)
++      return nullptr;
++
++    if ((Branch.getOpcode() != X86::JCC_1 && Branch.getOpcode() != X86::JCC_4) ||
++        Branch.getFlags() || MCPlus::getNumPrimeOperands(Branch) != 2 ||
++        !Branch.getOperand(0).isExpr() ||
++        !isa<MCSymbolRefExpr>(Branch.getOperand(0).getExpr()) ||
++        !Branch.getOperand(1).isImm() || getCondCode(Branch) != X86::COND_E ||
++        !isConditionalBranch(Branch) || isTailCall(Branch) ||
++        isDynamicBranch(Branch))
++      return nullptr;
++
++    Reg = Cmp.getOperand(0).getReg();
++    if (!RegInfo->getRegClass(X86::GR32RegClassID).contains(Reg) ||
++        X86II::isApxExtendedReg(Reg))
++      return nullptr;
++
++    // Also reject redundant prefixes and extra bytes elided by earlier passes.
++    const unsigned CmpSize = X86II::isX86_64ExtendedReg(Reg) ? 4 : 3;
++    const unsigned BranchSize = Branch.getOpcode() == X86::JCC_1 ? 2 : 6;
++    return InputSize == CmpSize + BranchSize ? &Cmp.getOperand(1) : nullptr;
++  }
++
+   unsigned getCondCode(const MCInst &Inst) const override {
+     unsigned Opcode = Inst.getOpcode();
+     if (X86::isJCC(Opcode))
+diff --git a/bolt/test/X86/compare-chain-reordering.s b/bolt/test/X86/compare-chain-reordering.s
+new file mode 100644
+index 000000000..8620a8ca9
+--- /dev/null
++++ b/bolt/test/X86/compare-chain-reordering.s
+@@ -0,0 +1,98 @@
++# REQUIRES: system-linux
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: link_fdata %s %t.o %t.accept ACCEPT
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostartfiles
++# RUN: llvm-bolt %t.exe --data %t.fdata --verify-cfg --lite=0 -v=1 \
++# RUN:   --reorder-blocks=none -o %t.off | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe --data %t.fdata --verify-cfg --lite=0 -v=1 \
++# RUN:   --reorder-blocks=none --reorder-compare-chains -o %t.on | FileCheck %s
++# RUN: llvm-objdump --no-show-raw-insn -d %t.on | FileCheck %s --check-prefix=ASM
++# RUN: llvm-bolt %t.exe --data %t.accept --verify-cfg --lite=0 -v=1 \
++# RUN:   --reorder-blocks=none --reorder-compare-chains -o %t.yes | FileCheck %s --check-prefix=YES
++# RUN: llvm-objdump --no-show-raw-insn -d %t.yes | FileCheck %s --check-prefix=APPLIED
++# RUN: llvm-bolt %t.exe --verify-cfg --lite=0 -v=1 --reorder-compare-chains \
++# RUN:   -o %t.empty | FileCheck %s --check-prefix=EMPTY
++
++# OFF-NOT: compare-chain
++# CHECK: compare-chain _start before cost=38400 key:in:hit:miss:target 10:10000:400:9600:36 20:9600:300:9300:42 30:9300:300:9000:48 40:9000:8500:500:54 50:500:200:300:60
++# CHECK-NEXT: {{.*}}compare-chain _start candidate cost=13900 key:in:hit:miss:target 40:10000:8500:1500:54 10:1500:400:1100:36 20:1100:300:800:42 30:800:300:500:48 50:500:200:300:60
++# CHECK-NEXT: {{.*}}compare-chain _start entries=10000 risk-old=1700 risk-new=2700 allowed=500 decision=risk-too-high
++# CHECK-NEXT: {{.*}}compare-chain _start skip=risk-too-high
++# CHECK: compare-chains checked={{[0-9]+}} rewritten=0 saved=0
++# CHECK-SAME: risk-too-high=1
++# YES: compare-chain _start entries=10000 risk-old=500 risk-new=700 allowed=500 decision=apply
++# YES-NEXT: {{.*}}compare-chain _start after cost=11100 key:in:hit:miss:target 40:10000:9600:400:54 10:400:100:300:36 30:300:100:200:48 20:200:0:200:42 50:200:100:100:60
++# YES: rewritten=1 saved=28700
++# EMPTY: compare-chain _start skip=profile
++# EMPTY: rewritten=0 saved=0
++
++# ASM-LABEL: <_start>:
++# ASM: cmpl $0xa, %r8d
++# ASM-NEXT: {{.*}}je {{.*}}<_start+0x24>
++# ASM: cmpl $0x14, %r8d
++# ASM: cmpl $0x1e, %r8d
++# ASM: cmpl $0x28, %r8d
++# ASM-NEXT: {{.*}}je {{.*}}<_start+0x36>
++# ASM: cmpl $0x32, %r8d
++# APPLIED-LABEL: <_start>:
++# APPLIED: cmpl $0x28, %r8d
++# APPLIED-NEXT: {{.*}}je {{.*}}<_start+0x36>
++# APPLIED-NEXT: {{.*}}cmpl $0xa, %r8d
++# APPLIED: cmpl $0x1e, %r8d
++# APPLIED: cmpl $0x14, %r8d
++# APPLIED: cmpl $0x32, %r8d
++
++.text
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 10000
++  cmpl $10, %r8d
++b1: je c1
++# FDATA: 1 _start #b1# 1 _start #c1# 0 400
++# FDATA: 1 _start #b1# 1 _start #f1# 0 9600
++f1: cmpl $20, %r8d
++b2: je c2
++# FDATA: 1 _start #b2# 1 _start #c2# 0 300
++# FDATA: 1 _start #b2# 1 _start #f2# 0 9300
++f2: cmpl $30, %r8d
++b3: je c3
++# FDATA: 1 _start #b3# 1 _start #c3# 0 300
++# FDATA: 1 _start #b3# 1 _start #f3# 0 9000
++f3: cmpl $40, %r8d
++b4: je c4
++# FDATA: 1 _start #b4# 1 _start #c4# 0 8500
++# FDATA: 1 _start #b4# 1 _start #f4# 0 500
++f4: cmpl $50, %r8d
++b5: je c5
++# FDATA: 1 _start #b5# 1 _start #c5# 0 200
++# FDATA: 1 _start #b5# 1 _start #f5# 0 300
++f5: movl $-1, %eax
++  ret
++c1: movl $101, %eax
++  ret
++c2: movl $202, %eax
++  ret
++c3: movl $303, %eax
++  ret
++c4: movl $404, %eax
++  ret
++c5: movl $505, %eax
++  ret
++.size _start, .-_start
++.section .note.GNU-stack,"",@progbits
++
++# ACCEPT: 0 [unknown] 0 1 _start 0 0 10000
++# ACCEPT: 1 _start #b1# 1 _start #c1# 0 100
++# ACCEPT: 1 _start #b1# 1 _start #f1# 0 9900
++# ACCEPT: 1 _start #b2# 1 _start #c2# 0 0
++# ACCEPT: 1 _start #b2# 1 _start #f2# 0 9900
++# ACCEPT: 1 _start #b3# 1 _start #c3# 0 100
++# ACCEPT: 1 _start #b3# 1 _start #f3# 0 9800
++# ACCEPT: 1 _start #b4# 1 _start #c4# 0 9600
++# ACCEPT: 1 _start #b4# 1 _start #f4# 0 200
++# ACCEPT: 1 _start #b5# 1 _start #c5# 0 100
++# ACCEPT: 1 _start #b5# 1 _start #f5# 0 100
+diff --git a/bolt/test/X86/compare-chain-risk.s b/bolt/test/X86/compare-chain-risk.s
+new file mode 100644
+index 000000000..2b7310093
+--- /dev/null
++++ b/bolt/test/X86/compare-chain-risk.s
+@@ -0,0 +1,136 @@
++# REQUIRES: system-linux
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.ZERO DATA_ZERO
++# RUN: link_fdata %s %t.o %t.BELOW DATA_BELOW
++# RUN: link_fdata %s %t.o %t.EXACT DATA_EXACT
++# RUN: link_fdata %s %t.o %t.ABOVE DATA_ABOVE
++# RUN: link_fdata %s %t.o %t.BAD DATA_BAD
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostartfiles
++# RUN: llvm-bolt %t.exe --data %t.ZERO --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.ZERO.out | FileCheck %s --check-prefix=ZERO
++# RUN: llvm-objdump --no-show-raw-insn -d %t.ZERO.out | FileCheck %s --check-prefix=MOVE
++# RUN: llvm-bolt %t.exe --data %t.BELOW --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.BELOW.out | FileCheck %s --check-prefix=BELOW
++# RUN: llvm-objdump --no-show-raw-insn -d %t.BELOW.out | FileCheck %s --check-prefix=MOVE
++# RUN: llvm-bolt %t.exe --data %t.EXACT --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.EXACT.out | FileCheck %s --check-prefix=EXACT
++# RUN: llvm-objdump --no-show-raw-insn -d %t.EXACT.out | FileCheck %s --check-prefix=MOVE
++# RUN: llvm-bolt %t.exe --data %t.ABOVE --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.ABOVE.out | FileCheck %s --check-prefix=ABOVE
++# RUN: llvm-objdump --no-show-raw-insn -d %t.ABOVE.out | FileCheck %s --check-prefix=KEEP
++# RUN: llvm-bolt %t.exe --data %t.BAD --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.BAD.out | FileCheck %s --check-prefix=BAD
++# RUN: llvm-objdump --no-show-raw-insn -d %t.BAD.out | FileCheck %s --check-prefix=KEEP
++# RUN: llvm-bolt %t.exe  --verify-cfg --lite=0 -v=1 --print-all \
++# RUN:   --print-only=_start --reorder-blocks=none --reorder-compare-chains \
++# RUN:   -o %t.EMPTY.out | FileCheck %s --check-prefix=EMPTY
++# RUN: llvm-objdump --no-show-raw-insn -d %t.EMPTY.out | FileCheck %s --check-prefix=KEEP
++
++# The first key has x hits, the second 8000, the third 1000, and the
++# default 1000 - x. The risk increment is x. The budget is 500.
++# ZERO: compare-chain _start entries=10000 risk-old=3000 risk-new=3000 allowed=500 decision=apply
++# ZERO: compare-chain _start after cost=14000 key:in:hit:miss:target 20:10000:8000:2000:27 10:2000:0:2000:21 30:2000:1000:1000:33
++# ZERO: rewritten=1 saved=8000
++# ZERO: Binary Function "_start" after compare chain reordering
++# ZERO: Successors: {{.*}} (mispreds: 0, count: 8000), {{.*}} (inferred count: 2000)
++# BELOW: compare-chain _start entries=10000 risk-old=2501 risk-new=3000 allowed=500 decision=apply
++# BELOW: compare-chain _start after cost=13501 key:in:hit:miss:target 20:10000:8000:2000:27 10:2000:499:1501:21 30:1501:1000:501:33
++# BELOW: rewritten=1 saved=7501
++# BELOW: Binary Function "_start" after compare chain reordering
++# BELOW: Successors: {{.*}} (mispreds: 0, count: 8000), {{.*}} (inferred count: 2000)
++# EXACT: compare-chain _start entries=10000 risk-old=2500 risk-new=3000 allowed=500 decision=apply
++# EXACT: compare-chain _start after cost=13500 key:in:hit:miss:target 20:10000:8000:2000:27 10:2000:500:1500:21 30:1500:1000:500:33
++# EXACT: rewritten=1 saved=7500
++# EXACT: Binary Function "_start" after compare chain reordering
++# EXACT: Successors: {{.*}} (mispreds: 0, count: 8000), {{.*}} (inferred count: 2000)
++# ABOVE: compare-chain _start entries=10000 risk-old=2499 risk-new=3000 allowed=500 decision=risk-too-high
++# ABOVE: compare-chain _start skip=risk-too-high
++# ABOVE: rewritten=0 saved=0
++# ABOVE: Binary Function "_start" after compare chain reordering
++# ABOVE: Successors: {{.*}} (mispreds: 0, count: 501), {{.*}}count: 9499)
++# BAD: compare-chain _start skip=counts
++# BAD: rewritten=0 saved=0
++# EMPTY: compare-chain _start skip=profile
++# EMPTY: rewritten=0 saved=0
++
++# MOVE-LABEL: <_start>:
++# MOVE: cmpl $0x14, %edi
++# MOVE-NEXT: {{.*}}je {{.*}}<_start+0x1b>
++# MOVE-NEXT: {{.*}}cmpl $0xa, %edi
++# MOVE-NEXT: {{.*}}je {{.*}}<_start+0x15>
++# MOVE-NEXT: {{.*}}cmpl $0x1e, %edi
++# MOVE-NEXT: {{.*}}je {{.*}}<_start+0x21>
++# KEEP-LABEL: <_start>:
++# KEEP: cmpl $0xa, %edi
++# KEEP-NEXT: {{.*}}je {{.*}}<_start+0x15>
++# KEEP-NEXT: {{.*}}cmpl $0x14, %edi
++# KEEP-NEXT: {{.*}}je {{.*}}<_start+0x1b>
++# KEEP-NEXT: {{.*}}cmpl $0x1e, %edi
++# KEEP-NEXT: {{.*}}je {{.*}}<_start+0x21>
++
++.text
++.globl _start
++.type _start,@function
++_start:
++  cmpl $10, %edi
++b1: je c1
++f1: cmpl $20, %edi
++b2: je c2
++f2: cmpl $30, %edi
++b3: je c3
++f3: movl $-1, %eax
++  ret
++c1: movl $101, %eax
++  ret
++c2: movl $202, %eax
++  ret
++c3: movl $303, %eax
++  ret
++.size _start, .-_start
++.section .note.GNU-stack,"",@progbits
++
++# DATA_ZERO: 0 [unknown] 0 1 _start 0 0 10000
++# DATA_ZERO: 1 _start #b1# 1 _start #c1# 0 0
++# DATA_ZERO: 1 _start #b1# 1 _start #f1# 0 10000
++# DATA_ZERO: 1 _start #b2# 1 _start #c2# 0 8000
++# DATA_ZERO: 1 _start #b2# 1 _start #f2# 0 2000
++# DATA_ZERO: 1 _start #b3# 1 _start #c3# 0 1000
++# DATA_ZERO: 1 _start #b3# 1 _start #f3# 0 1000
++
++# DATA_BELOW: 0 [unknown] 0 1 _start 0 0 10000
++# DATA_BELOW: 1 _start #b1# 1 _start #c1# 0 499
++# DATA_BELOW: 1 _start #b1# 1 _start #f1# 0 9501
++# DATA_BELOW: 1 _start #b2# 1 _start #c2# 0 8000
++# DATA_BELOW: 1 _start #b2# 1 _start #f2# 0 1501
++# DATA_BELOW: 1 _start #b3# 1 _start #c3# 0 1000
++# DATA_BELOW: 1 _start #b3# 1 _start #f3# 0 501
++
++# DATA_EXACT: 0 [unknown] 0 1 _start 0 0 10000
++# DATA_EXACT: 1 _start #b1# 1 _start #c1# 0 500
++# DATA_EXACT: 1 _start #b1# 1 _start #f1# 0 9500
++# DATA_EXACT: 1 _start #b2# 1 _start #c2# 0 8000
++# DATA_EXACT: 1 _start #b2# 1 _start #f2# 0 1500
++# DATA_EXACT: 1 _start #b3# 1 _start #c3# 0 1000
++# DATA_EXACT: 1 _start #b3# 1 _start #f3# 0 500
++
++# DATA_ABOVE: 0 [unknown] 0 1 _start 0 0 10000
++# DATA_ABOVE: 1 _start #b1# 1 _start #c1# 0 501
++# DATA_ABOVE: 1 _start #b1# 1 _start #f1# 0 9499
++# DATA_ABOVE: 1 _start #b2# 1 _start #c2# 0 8000
++# DATA_ABOVE: 1 _start #b2# 1 _start #f2# 0 1499
++# DATA_ABOVE: 1 _start #b3# 1 _start #c3# 0 1000
++# DATA_ABOVE: 1 _start #b3# 1 _start #f3# 0 499
++
++# DATA_BAD: 0 [unknown] 0 1 _start 0 0 10000
++# DATA_BAD: 1 _start #b1# 1 _start #c1# 0 500
++# DATA_BAD: 1 _start #b1# 1 _start #f1# 0 9500
++# DATA_BAD: 1 _start #b2# 1 _start #c2# 0 8000
++# DATA_BAD: 1 _start #b2# 1 _start #f2# 0 1490
++# DATA_BAD: 1 _start #b3# 1 _start #c3# 0 1000
++# DATA_BAD: 1 _start #b3# 1 _start #f3# 0 500
